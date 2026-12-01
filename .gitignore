@@ -1,0 +1,38 @@
+# Unreal-generated outputs (including plugins)
+/Binaries/
+/Intermediate/
+/Saved/
+/DerivedDataCache/
+/Builds/
+/Packaged/
+/Plugins/**/Intermediate/
+/Plugins/**/Saved/
+/Plugins/**/DerivedDataCache/
+# Keep prebuilt plugin libraries trackable. Ignore Binaries for source-built plugins individually.
+
+# Generated Visual Studio, Rider, and Unreal IDE files
+/.vs/
+/.idea/
+*.sln
+*.slnx
+*.suo
+*.user
+*.userprefs
+*.VC.db
+*.VC.opendb
+*.code-workspace
+/compile_commands.json
+/.vscode/compileCommands_*.json
+/.vscode/compileCommands_*/
+
+/.vscode/ipch/
+# Personal editor state
+.vscode/*.log
+.DS_Store
+Thumbs.db
+
+# Local environment variables
+.env
+.env.local
+
+# Keep Config, Source, Content, Model, Build resources, .uplugin, and .uproject in Git.
