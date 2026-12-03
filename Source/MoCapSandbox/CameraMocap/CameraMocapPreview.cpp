@@ -1,5 +1,7 @@
 #include "CameraMocapPreview.h"
 #include "CameraBodyCapture.h"
+#include "AnimationRuntime.h"
+#include "Studio/StudioMetaHuman.h"
 
 #include "Components/PoseableMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
@@ -30,6 +32,7 @@ namespace
 	const FName TrackedKey(TEXT("MocapTracked"));
 	const FName SequenceKey(TEXT("MocapSequence"));
 	const FName CaptureKey(TEXT("MocapCaptureMicros"));
+	const FName ClearanceKey(TEXT("MocapFloorClearanceCm"));
 	const FName GenerationKey(TEXT("MocapGeneration"));
 
 	const TArray<FName>& LandmarkProperties()
@@ -198,8 +201,23 @@ void ACameraMocapPreview::BeginPlay()
 	const int32 R = Rig.FindBoneIndex(TEXT("upperarm_r"));
 	const int32 Neck = Rig.FindBoneIndex(TEXT("neck_01"));
 	Pelvis = Rig.FindBoneIndex(TEXT("pelvis"));
-	LeftFoot = Rig.FindBoneIndex(TEXT("foot_l"));
-	RightFoot = Rig.FindBoneIndex(TEXT("foot_r"));
+	for (FName Name : {FName(TEXT("foot_l")), FName(TEXT("foot_r")), FName(TEXT("ball_l")), FName(TEXT("ball_r"))})
+	{
+		const int32 Bone = Rig.FindBoneIndex(Name);
+		if (Bone == INDEX_NONE) continue;
+		const FTransform& Rest = BindComponent[Bone];
+		const FVector Sole(Rest.GetLocation().X, Rest.GetLocation().Y, 0.);
+		SupportPoints.Add({Bone, Rest.InverseTransformPosition(Sole), INDEX_NONE, 0.});
+	}
+	const auto AddSupport = [&](FName Name, int32 Landmark, double Radius)
+	{
+		const int32 Bone = Rig.FindBoneIndex(Name);
+		if (Bone != INDEX_NONE) SupportPoints.Add({Bone, FVector::ZeroVector, Landmark, Radius});
+	};
+	AddSupport(TEXT("index_01_l"), 19, 1.5);
+	AddSupport(TEXT("index_01_r"), 20, 1.5);
+	AddSupport(TEXT("calf_l"), 25, 4.);
+	AddSupport(TEXT("calf_r"), 26, 4.);
 	if (L == INDEX_NONE || R == INDEX_NONE || Neck == INDEX_NONE || Pelvis == INDEX_NONE)
 	{
 		UE_LOG(LogCameraMocap, Error, TEXT("Body mesh needs Manny-compatible body bone names."));
@@ -209,6 +227,20 @@ void ACameraMocapPreview::BeginPlay()
 	CameraRight = (BindComponent[L].GetLocation() - BindComponent[R].GetLocation()).GetSafeNormal();
 	BodyForward = FVector::CrossProduct(BodyUp, CameraRight).GetSafeNormal();
 	BodyUp = FVector::CrossProduct(CameraRight, BodyForward).GetSafeNormal();
+	for (TActorIterator<AStudioMetaHuman> It(GetWorld()); It; ++It)
+	{
+		if (!It->IsHidden() && It->GetNavAgentLocation().Equals(GetActorLocation(), 1.0))
+		{
+			StudioCharacter = *It;
+			bStudioCharacterCollision = It->GetActorEnableCollision();
+			It->SetActorEnableCollision(false);
+			if (It->FollowCapturePose(Body))
+				Body->SetVisibility(false);
+			else
+				It->SetActorHiddenInGame(true);
+			break;
+		}
+	}
 	StartInput();
 }
 
@@ -323,6 +355,12 @@ void ACameraMocapPreview::CloseInput()
 
 void ACameraMocapPreview::EndPlay(const EEndPlayReason::Type Reason)
 {
+	if (StudioCharacter.IsValid())
+	{
+		StudioCharacter->SetActorHiddenInGame(false);
+		StudioCharacter->SetActorEnableCollision(bStudioCharacterCollision);
+		if (!Body->IsVisible()) StudioCharacter->RestoreStudioPose();
+	}
 	CloseInput();
 	if (LiveSource)
 	{
@@ -390,6 +428,11 @@ void ACameraMocapPreview::SetTracking(bool bNewTracking)
 {
 	if (bTracking == bNewTracking) return;
 	bTracking = bNewTracking;
+	if (!bTracking)
+	{
+		FloorContact = FCameraFloorContact();
+		AirborneClearanceCm = 0.;
+	}
 	++TrackingGeneration;
 	UE_LOG(LogCameraMocap, Display, TEXT("Body tracking %s (sequence=%u)"), bTracking ? TEXT("acquired") : TEXT("lost"), Sequence);
 }
@@ -423,6 +466,8 @@ void ACameraMocapPreview::Tick(float DeltaSeconds)
 			LastArrival = Now;
 			++Accepted;
 			SetTracking(bGood);
+			LastPlaybackPass = Frame.PlaybackPass;
+			AirborneClearanceCm = FloorContact.Update(Frame);
 			bReceived = true;
 		}
 	}
@@ -452,9 +497,9 @@ void ACameraMocapPreview::Tick(float DeltaSeconds)
 void ACameraMocapPreview::ReportStatus() const
 {
 	UE_LOG(LogCameraMocap, Display,
-		TEXT("MCP1 listening=%d tracked=%d accepted=%llu rejected=%llu posed=%llu sequence=%u capture_us=%llu max_local_delta_deg=%.2f pelvis_drop_cm=%.2f peak_pelvis_drop_cm=%.2f live_subject=%s live_applied=%llu max_visible_delta_deg=%.2f live_peak_pelvis_drop_cm=%.2f"),
+		TEXT("MCP1 listening=%d tracked=%d accepted=%llu rejected=%llu posed=%llu sequence=%u capture_us=%llu max_local_delta_deg=%.2f pelvis_drop_cm=%.2f peak_pelvis_drop_cm=%.2f live_subject=%s live_applied=%llu max_visible_delta_deg=%.2f live_peak_pelvis_drop_cm=%.2f clearance_cm=%.2f"),
 		Socket != nullptr, bTracking, Accepted, Rejected, PosedFrames, Sequence, CaptureMicros, MaxRotationDegrees, PelvisDropCm, PeakPelvisDropCm,
-		*Subject.ToString(), LiveApplied, MaxVisibleDeltaDegrees, LivePeakPelvisDropCm);
+		*Subject.ToString(), LiveApplied, MaxVisibleDeltaDegrees, LivePeakPelvisDropCm, AirborneClearanceCm);
 }
 
 ACameraMocapPreview* ACameraMocapPreview::FindInWorld(UWorld* World)
@@ -557,25 +602,8 @@ void ACameraMocapPreview::PublishPose(float DeltaSeconds)
 		MaxRotationDegrees = FMath::Max(MaxRotationDegrees, float(FMath::RadiansToDegrees(
 			BindLocal[B].GetRotation().AngularDistance(Pose[B].GetRotation()))));
 	}
-	const FVector Up = Body->GetComponentTransform().InverseTransformVectorNoScale(FVector::UpVector);
-	double TargetDrop = 0.0;
-	const bool bBothLegsVisible = bTracking &&
-		FMath::Min3(Confidence[23], Confidence[25], Confidence[27]) >= MinVisibility &&
-		FMath::Min3(Confidence[24], Confidence[26], Confidence[28]) >= MinVisibility;
-	if (bBothLegsVisible && LeftFoot != INDEX_NONE && RightFoot != INDEX_NONE)
-	{
-		// The lower ankle is the support foot if the performer lifts one leg.
-		// Compare each ankle to its own bind height to preserve rig proportions.
-		const double RiseL = FVector::DotProduct(SolvedComponent[LeftFoot].GetTranslation() - BindComponent[LeftFoot].GetTranslation(), Up);
-		const double RiseR = FVector::DotProduct(SolvedComponent[RightFoot].GetTranslation() - BindComponent[RightFoot].GetTranslation(), Up);
-		TargetDrop = FMath::Min(RiseL, RiseR);
-	}
-	PelvisDropCm = FMath::Lerp(PelvisDropCm, TargetDrop, Alpha);
+	PelvisDropCm = GroundPose(Pose, AirborneClearanceCm, [this](int32 I) { return bTracking && Confidence[I] >= MinVisibility; });
 	PeakPelvisDropCm = FMath::Max(PeakPelvisDropCm, PelvisDropCm);
-	const int32 PelvisParent = Rig.GetParentIndex(Pelvis);
-	const FVector Vertical = -PelvisDropCm * Up;
-	const FVector LocalOffset = PelvisParent == INDEX_NONE ? Vertical : SolvedComponent[PelvisParent].InverseTransformVector(Vertical);
-	Pose[Pelvis].AddToTranslation(LocalOffset);
 	FLiveLinkFrameDataStruct Frame(FLiveLinkAnimationFrameData::StaticStruct());
 	FLiveLinkAnimationFrameData& Animation = *Frame.Cast<FLiveLinkAnimationFrameData>();
 	Animation.Transforms = Pose;
@@ -583,6 +611,7 @@ void ACameraMocapPreview::PublishPose(float DeltaSeconds)
 	Meta.Add(TrackedKey, bTracking ? TEXT("1") : TEXT("0"));
 	Meta.Add(SequenceKey, LexToString(Sequence));
 	Meta.Add(CaptureKey, LexToString(CaptureMicros));
+	Meta.Add(ClearanceKey, LexToString(AirborneClearanceCm));
 	Meta.Add(GenerationKey, LexToString(TrackingGeneration));
 	Animation.PropertyValues.Reserve(33 * 4);
 	for (int32 I = 0; I < 33; ++I)
@@ -594,6 +623,26 @@ void ACameraMocapPreview::PublishPose(float DeltaSeconds)
 	}
 	if (auto* Client = GetLiveClient(); Client && LiveSource->bAttached.Load())
 		Client->PushSubjectFrameData_AnyThread({LiveSource->Guid, Subject}, MoveTemp(Frame));
+}
+
+double ACameraMocapPreview::GroundPose(TArray<FTransform>& LocalPose, double ClearanceCm, TFunctionRef<bool(int32)> IsVisible) const
+{
+	const FReferenceSkeleton& Rig = BodyMesh->GetRefSkeleton();
+	const FVector Up = Body->GetComponentTransform().InverseTransformVectorNoScale(FVector::UpVector);
+	double Lowest = DBL_MAX;
+	for (const FSupportPoint& Point : SupportPoints)
+	{
+		if (Point.Landmark != INDEX_NONE && !IsVisible(Point.Landmark)) continue;
+		const FTransform Bone = FAnimationRuntime::GetComponentSpaceTransform(Rig, LocalPose, Point.Bone);
+		const double Height = FVector::DotProduct(Up, Bone.TransformPosition(Point.LocalOffset)) - Point.Radius;
+		Lowest = FMath::Min(Lowest, Height);
+	}
+	if (Lowest == DBL_MAX) return 0.;
+	const FVector Correction = (ClearanceCm - Lowest) * Up;
+	const int32 Parent = Rig.GetParentIndex(Pelvis);
+	LocalPose[Pelvis].AddToTranslation(Parent == INDEX_NONE ? Correction :
+		FAnimationRuntime::GetComponentSpaceTransform(Rig, LocalPose, Parent).InverseTransformVector(Correction));
+	return Lowest - ClearanceCm;
 }
 
 bool ACameraMocapPreview::ApplyLiveLinkPose(double Now)
@@ -652,6 +701,10 @@ bool ACameraMocapPreview::ApplyLiveLinkPose(double Now)
 	if (bNewSample) LastLiveArrival = Now;
 	if (bTrackedSample && Now - LastLiveArrival > StaleSeconds) return false;
 
+	const FString* FloorClearance = Meta.Find(ClearanceKey);
+	double Clearance = 0.;
+	if (FloorClearance && (!LexTryParseString(Clearance, **FloorClearance) || !FMath::IsFinite(Clearance) || Clearance < 0.))
+		return false;
 	auto& Visible = Body->BoneSpaceTransforms;
 	const auto& Bind = Rig.GetRefBonePose();
 	Visible = Bind;
@@ -663,6 +716,14 @@ bool ACameraMocapPreview::ApplyLiveLinkPose(double Now)
 		Visible[Target] = Frame->Transforms[I];
 		MaxVisibleDeltaDegrees = FMath::Max(MaxVisibleDeltaDegrees, float(FMath::RadiansToDegrees(
 			Bind[Target].GetRotation().AngularDistance(Visible[Target].GetRotation()))));
+	}
+	// Local bone rotations can move a planted sole through the floor during Live Link interpolation.
+	// Enforce contact again on the evaluated pose using the receiving mesh's proportions.
+	if (FloorClearance)
+	{
+		GroundPose(Visible, Clearance, [&](int32 I) {
+			return bTrackedSample && Frame->PropertyValues.Num() == 33 * 4 && Frame->PropertyValues[4 * I + 3] >= MinVisibility;
+		});
 	}
 	Body->MarkRefreshTransformDirty();
 	Body->RefreshBoneTransforms();

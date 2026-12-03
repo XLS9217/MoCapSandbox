@@ -9,6 +9,8 @@ struct FCameraBodyFrame
 	uint32 Sequence = 0;
 	uint64 CaptureMicros = 0;
 	bool bTracked = false;
+	TArray<FVector2D> ImagePoints; // Original video pixels (X right, Y down).
+	uint32 PlaybackPass = 0; // Increments on each successful video loop, even if Poll skips frames.
 };
 
 /** Owns one native video input and one inference worker. Poll on the game thread. */

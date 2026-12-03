@@ -175,10 +175,11 @@ bool FCameraBodyInference::Initialize(FString& OutError)
 }
 
 bool FCameraBodyInference::Track(const uint8* Data, int32 Width, int32 Height, int32 Stride, int32 Channels,
-	TArray<FVector>& OutPointsMeters, TArray<float>& OutVisibility, FString& OutError)
+	TArray<FVector>& OutPointsMeters, TArray<float>& OutVisibility, FString& OutError, TArray<FVector2D>* OutImagePoints)
 {
 	OutPointsMeters.Reset();
 	OutVisibility.Reset();
+	if (OutImagePoints) OutImagePoints->Reset();
 	OutError.Reset();
 #if WITH_OPENCV
 	using namespace CameraBodyInference;
@@ -261,18 +262,26 @@ bool FCameraBodyInference::Track(const uint8* Data, int32 Width, int32 Height, i
 	}
 	const double Cos = FMath::Cos(AngleRad);
 	const double Sin = FMath::Sin(AngleRad);
+	cv::Matx23d CropToImage;
+	if (OutImagePoints) cv::invertAffineTransform(Affine, CropToImage);
 	for (int32 I = 0; I < LandmarkCount; ++I)
 	{
 		const float* Point = Impl->World + 3 * I;
-		const float Logit = Impl->Landmarks[5 * I + 3];
-		if (!FMath::IsFinite(Point[0]) || !FMath::IsFinite(Point[1]) || !FMath::IsFinite(Point[2]) || !FMath::IsFinite(Logit))
+		const float* Landmark = Impl->Landmarks + 5 * I;
+		const float Logit = Landmark[3];
+		cv::Vec2d Pixel(0., 0.);
+		if (OutImagePoints) Pixel = CropToImage * cv::Vec3d(Landmark[0], Landmark[1], 1.);
+		if (!FMath::IsFinite(Point[0]) || !FMath::IsFinite(Point[1]) || !FMath::IsFinite(Point[2]) ||
+			!FMath::IsFinite(Logit) || !FMath::IsFinite(Pixel[0]) || !FMath::IsFinite(Pixel[1]))
 		{
 			OutPointsMeters.Reset();
 			OutVisibility.Reset();
+			if (OutImagePoints) OutImagePoints->Reset();
 			return false;
 		}
 		OutPointsMeters.Emplace(Cos * Point[0] - Sin * Point[1], Sin * Point[0] + Cos * Point[1], Point[2]);
 		OutVisibility.Add(1.f / (1.f + FMath::Exp(-FMath::Clamp(Logit, -50.f, 50.f))));
+		if (OutImagePoints) OutImagePoints->Emplace(Pixel[0], Pixel[1]);
 	}
 	const FVector HipCenter = (OutPointsMeters[23] + OutPointsMeters[24]) * 0.5;
 	for (FVector& Point : OutPointsMeters)

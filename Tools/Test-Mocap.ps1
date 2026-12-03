@@ -1,9 +1,11 @@
 # Assets uses the open editor; the runtime checks use an offscreen DebugGame build.
 [CmdletBinding()]
 param(
-    [ValidateSet('Assets', 'Controls', 'LiveLink', 'LiveLinkBus')][string]$Check = 'Assets',
+    [ValidateSet('Assets', 'Controls', 'LiveLink', 'LiveLinkBus', 'Grounding')][string]$Check = 'Assets',
     [ValidateSet('Manny', 'MetaHuman')][string]$Body = 'Manny',
-    [ValidateSet('DebugGame', 'Development')][string]$Configuration = 'DebugGame'
+    [ValidateSet('DebugGame', 'Development')][string]$Configuration = 'DebugGame',
+    [string]$Clip = 'Saved/TestClips/squat_test1.avi',
+    [switch]$ExpectFlight
 )
 
 $ErrorActionPreference = 'Stop'
@@ -145,18 +147,21 @@ if ($Check -eq 'Assets') {
     $arguments = @(('"' + $projectFile + '"'), $map, '-game', '-RenderOffscreen',
         '-SaveToUserDir', ('-UserDir="' + (Join-Path $runDir 'User') + '"'), '-ddc=InstalledNoZenLocalFallback', '-DDC-ForceMemoryCache',
         ('-ReportExportPath="' + $runDir + '"'), '-TestExit="Automation Test Queue Empty"')
-    if ($Check -eq 'LiveLink') {
-        $clip = Join-Path $projectDir 'Saved/TestClips/squat_test1.avi'
-        if (!(Test-Path -LiteralPath $clip -PathType Leaf)) { throw "Missing Live Link test clip at $clip" }
-        $arguments += @('-Multiprocess', '-DisablePython', '-MocapPreview', '-MocapInput=video:Saved/TestClips/squat_test1.avi',
-            '-ExecCmds="Automation RunTests MoCapSandbox.Camera.LiveLinkBody"')
+    if ($Check -in @('LiveLink', 'Grounding')) {
+        $clipFile = if ([IO.Path]::IsPathRooted($Clip)) { $Clip } else { Join-Path $projectDir $Clip }
+        if (!(Test-Path -LiteralPath $clipFile -PathType Leaf)) { throw "Missing test clip at $clipFile" }
+        $expected = if ($Check -eq 'Grounding') { 'MoCapSandbox.Camera.Grounding' } else { 'MoCapSandbox.Camera.LiveLinkBody' }
+        $arguments += @('-Multiprocess', '-DisablePython', '-MocapPreview', ('-MocapInput="video:' + $clipFile + '"'),
+            ('-ExecCmds="Automation RunTests ' + $expected + '"'))
+        if ($Check -eq 'Grounding' -and $ExpectFlight) { $arguments += '-MocapExpectFlight' }
         if ($Body -eq 'MetaHuman') { $arguments += @('-EnablePlugins=MetaHumanCharacter','-MocapMesh=metahuman') }
     } elseif ($Check -eq 'Controls') {
+        $expected = 'MoCapSandbox.Studio.Controls'
         $arguments += @('-DisablePython', '-Multiprocess', '-ExecCmds="Automation RunTests MoCapSandbox.Studio.Controls"')
     }
 }
 $arguments += @('-unattended', '-nosound', '-nosplash', '-NoCrashDialog', ('-abslog="' + $log + '"'))
-if ($Check -eq 'LiveLink') { $arguments += '-d3d12' } else { $arguments += '-nullrhi' }
+if ($Check -in @('LiveLink', 'Grounding')) { $arguments += '-d3d12' } else { $arguments += '-nullrhi' }
 
 # UnrealFrontend adds -Log itself. Give the process a private, never-displayed Windows
 # desktop so even a console window allocated by Unreal cannot appear over the user's editor.
@@ -192,7 +197,6 @@ if ($Check -eq 'Assets') {
     if (!(Test-Path -LiteralPath $reply) -or ((Get-Content $reply) -join ',') -ne 'True,True') { throw "Open editor asset check failed. See $log" }
     "PASS: editor PID $editorPid found the studio map and Manny mesh."
 } else {
-    $expected = if ($Check -eq 'LiveLink') { 'MoCapSandbox.Camera.LiveLinkBody' } else { 'MoCapSandbox.Studio.Controls' }
     Confirm-AutomationReport $runDir $expected
     "PASS: $expected. Results: $runDir"
 }

@@ -39,6 +39,7 @@ struct FCameraBodyCapture::FImpl final : FRunnable
 	FCriticalSection FrameLock;
 	TOptional<FCameraBodyFrame> Latest;
 	uint32 NextSequence = 0;
+	uint32 PlaybackPass = 0;
 
 	~FImpl()
 	{
@@ -60,6 +61,7 @@ struct FCameraBodyCapture::FImpl final : FRunnable
 	void Publish(FCameraBodyFrame&& Frame)
 	{
 		Frame.Sequence = NextSequence++;
+		Frame.PlaybackPass = PlaybackPass;
 		FScopeLock Lock(&FrameLock);
 		Latest.Emplace(MoveTemp(Frame));
 	}
@@ -107,6 +109,7 @@ struct FCameraBodyCapture::FImpl final : FRunnable
 						return 1;
 					}
 					bReadInPass = false;
+					++PlaybackPass;
 					continue;
 				}
 				if (!bVideo || !bReadInPass)
@@ -128,7 +131,7 @@ struct FCameraBodyCapture::FImpl final : FRunnable
 			else
 			{
 				Frame.bTracked = Inference.Track(Image.data, Image.cols, Image.rows, static_cast<int32>(Image.step[0]),
-					Image.channels(), Frame.Points, Frame.Visibility, Error);
+					Image.channels(), Frame.Points, Frame.Visibility, Error, &Frame.ImagePoints);
 			}
 			Publish(MoveTemp(Frame));
 			if (!Error.IsEmpty())

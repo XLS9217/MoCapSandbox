@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "CameraFloorContact.h"
 #include "CameraMocapPreview.generated.h"
 
 class UPoseableMeshComponent;
@@ -11,6 +12,7 @@ class FSocket;
 class FInternetAddr;
 class FCameraMocapLiveSource;
 class FCameraBodyCapture;
+class AStudioMetaHuman;
 
 /** Optional standalone preview. Place in a level or run mocap.Start in PIE. */
 UCLASS()
@@ -28,6 +30,8 @@ public:
 	static ACameraMocapPreview* FindInWorld(UWorld* World);
 	uint32 GetTrackingGeneration() const { return LiveTrackingGeneration; }
 	uint64 GetAppliedLiveLinkFrames() const { return LiveApplied; }
+	uint32 GetPlaybackPass() const { return LastPlaybackPass; }
+	uint32 GetCaptureSequence() const { return Sequence; }
 	FName GetInputSubjectName() const { return Subject; }
 	bool GetCameraFrame(TArray<FVector>& OutPointsMeters, TArray<float>& OutVisibility,
 		uint32& OutSequence, uint64& OutCaptureMicros) const;
@@ -51,12 +55,15 @@ protected:
 	TObjectPtr<UPoseableMeshComponent> Body;
 
 private:
+	TWeakObjectPtr<AStudioMetaHuman> StudioCharacter;
+	bool bStudioCharacterCollision = false;
 	bool OpenReceiver();
 	bool AcceptPacket(const uint8* Bytes, int32 Size, int32 SenderPort, double Now);
 	void StartInput();
 	void CloseInput();
 	void UpdateBodyPoint(int32 Index, const FVector& Position, float Visibility);
 	void PublishPose(float DeltaSeconds);
+	double GroundPose(TArray<FTransform>& LocalPose, double ClearanceCm, TFunctionRef<bool(int32)> IsVisible) const;
 	bool ApplyLiveLinkPose(double Now);
 	void ClearLiveLinkPose();
 	void SetTracking(bool bNewTracking);
@@ -106,9 +113,18 @@ private:
 	uint64 PosedFrames = 0;
 	float MaxRotationDegrees = 0;
 	int32 Pelvis = INDEX_NONE;
-	int32 LeftFoot = INDEX_NONE;
-	int32 RightFoot = INDEX_NONE;
+	struct FSupportPoint
+	{
+		int32 Bone;
+		FVector LocalOffset;
+		int32 Landmark;
+		double Radius;
+	};
+	TArray<FSupportPoint> SupportPoints;
 	double PelvisDropCm = 0;
+	FCameraFloorContact FloorContact;
+	double AirborneClearanceCm = 0.;
+	uint32 LastPlaybackPass = 0;
 	double PeakPelvisDropCm = 0;
 };
 
